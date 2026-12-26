@@ -1395,13 +1395,35 @@ class OracleEngine(EngineBase):
             # 回滚删除时会重新插入该行，ROWID 随之改变，更早的回滚 SQL 按旧 ROWID 找不到它。
             raise ValueError("Oracle 工单先变更后删除了同一行，无法完整回滚")
 
+    @staticmethod
+    def _check_tables(cursor, tables):
+        """检查工单变更过的表能否回滚，tables 的键为 (属主, 表名)，值为是否有更新操作。
+
+        更新分区键会让行移到另一个分区，LogMiner 仍记录旧 ROWID，回滚 SQL 找不到该行。
+        是否真的移动过无法可靠识别，所以更新过开启了行移动的分区表时，不生成回滚 SQL。
+        """
+        for (owner, table_name), updated in tables.items():
+            cursor.execute(
+                """select trim(partitioned), trim(row_movement) from all_tables
+                where owner = :owner and table_name = :table_name""",
+                {"owner": owner, "table_name": table_name},
+            )
+            table = cursor.fetchone()
+            # 对象表不在 all_tables 中，LogMiner 给出的回滚 SQL 也不能还原数据。
+            if table is None:
+                raise ValueError(f"无法确认 {owner}.{table_name} 能否回滚")
+            if updated and tuple(table) == ("YES", "ENABLED"):
+                raise ValueError(
+                    f"{owner}.{table_name} 是开启了行移动的分区表，更新后无法可靠回滚"
+                )
+
     def _mine_dml_rollback(self, cursor, logminer, view, filters, expected_txns):
         with logminer:
             xid_column = ""
             undo_xids = set()
             if expected_txns is not None:
                 filters += self.SCN_CHANGE_FILTER
-                xid_column = ", xid, row_id"
+                xid_column = ", xid, row_id, seg_owner, table_name"
             # 保留 redo 缺口标记，其余记录只读取当前工单会话。
             cursor.execute(
                 f"""select sql_redo, sql_undo, csf, status, operation_code, rs_id, ssn{xid_column}
@@ -1415,6 +1437,7 @@ class OracleEngine(EngineBase):
             redo_parts = []
             undo_parts = []
             changed_row_ids = set()
+            changed_tables = {}
             # CSF 为 1 表示语句还有分片，拼接完整后按执行顺序的倒序保存。
             for record in cursor:
                 redo, undo, continued, status, operation_code, rs_id, ssn = record[:7]
@@ -1423,6 +1446,10 @@ class OracleEngine(EngineBase):
                 if expected_txns is not None:
                     self._check_reversible(
                         operation_code, status, record[8], changed_row_ids
+                    )
+                    table = record[9:11]
+                    changed_tables[table] = (
+                        changed_tables.get(table, False) or operation_code == 3
                     )
                     if record[7] is not None:
                         undo_xids.add(record[7])
@@ -1453,6 +1480,7 @@ class OracleEngine(EngineBase):
             # 工单逐条提交。部分二进制 XML 变更没有日志行，只按事务数设下限，不比较影响行数。
             if expected_txns and len(undo_xids) < expected_txns:
                 raise ValueError("Oracle 已变更数据但未获取到全部事务的 DML 回滚 SQL")
+            self._check_tables(cursor, changed_tables)
             rows.reverse()
             return rows, has_dml_undo
 
@@ -1496,7 +1524,8 @@ class OracleEngine(EngineBase):
             logminer = self._logminer(cursor, begin_time, end_time, scns)
             if scns is not None:
                 view = "sys.v_$logmnr_contents"
-                filters = """seg_owner <> 'SYS' and rollback = 0
+                # 统一审计会在同一会话写入 AUDSYS 的表，不属于工单的变更。
+                filters = """seg_owner not in ('SYS', 'AUDSYS') and rollback = 0
                     and session# = to_number(sys_context('USERENV', 'SID'))
                     and serial# = (select serial# from sys.v_$session
                         where sid = to_number(sys_context('USERENV', 'SID')))
@@ -1564,7 +1593,7 @@ class OracleEngine(EngineBase):
                     )
                     for row in execute_rows
                 ):
-                    check_changes = f"""select operation_code, status, row_id
+                    check_changes = f"""select operation_code, status, row_id, seg_owner, table_name
                         from {view}
                         where operation_code = 34 or ({filters}{self.SCN_CHANGE_FILTER})
                         order by scn, rs_id, ssn, rownum"""
@@ -1587,10 +1616,28 @@ class OracleEngine(EngineBase):
             with logminer:
                 if check_changes:
                     changed_row_ids = set()
+                    changed_tables = {}
                     cursor.execute(check_changes)
-                    for operation_code, status, row_id in cursor:
+                    for operation_code, status, row_id, owner, table_name in cursor:
                         self._check_reversible(
                             operation_code, status, row_id, changed_row_ids
+                        )
+                        table = (owner, table_name)
+                        changed_tables[table] = (
+                            changed_tables.get(table, False) or operation_code == 3
+                        )
+                    self._check_tables(cursor, changed_tables)
+                    # 工单可能临时开启行移动，更新后再关闭，此时表上已看不出来。
+                    if any(changed_tables.values()) and any(
+                        re.search(
+                            r"\bdisable\s+row\s+movement\b",
+                            remove_comments(row.sql, db_type="oracle"),
+                            re.I,
+                        )
+                        for row in execute_rows
+                    ):
+                        raise ValueError(
+                            "Oracle 工单中关闭了行移动，更新后无法可靠回滚"
                         )
                 cursor.execute(undo_sql)
                 rows = cursor.fetchall()
