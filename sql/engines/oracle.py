@@ -1372,16 +1372,36 @@ class OracleEngine(EngineBase):
                 # 查询或注册后续文件失败时也要结束挖掘会话，释放 Oracle 资源。
                 cursor.execute("begin sys.dbms_logmnr.end_logmnr; end;")
 
+    # 除增删改外，还需读取 LOB、XML 和 UNSUPPORTED 变更，避免只留下普通表的回滚。
+    SCN_CHANGE_FILTER = " and operation_code in (1, 2, 3, 10, 11, 29, 68, 70, 71, 255)"
+
+    @staticmethod
+    def _check_reversible(operation_code, status, row_id, changed_row_ids):
+        """检查 19c 及以上的一条变更能否还原，changed_row_ids 记录本工单插入或修改过的行。"""
+        if operation_code == 34:
+            raise ValueError("Oracle LogMiner 检测到 redo 缺口")
+        if operation_code not in (1, 2, 3):
+            raise ValueError(
+                f"Oracle 无法生成回滚 SQL (OPERATION_CODE={operation_code})"
+            )
+        if status != 0:
+            raise ValueError(f"Oracle LogMiner 回滚记录无效 (STATUS={status})")
+        # 索引组织表没有实际 ROWID（文件、块、行号全为 A），回滚 SQL 按主键定位，不受影响。
+        if row_id and row_id.endswith("A" * 12):
+            return
+        if operation_code != 2:
+            changed_row_ids.add(row_id)
+        elif row_id in changed_row_ids:
+            # 回滚删除时会重新插入该行，ROWID 随之改变，更早的回滚 SQL 按旧 ROWID 找不到它。
+            raise ValueError("Oracle 工单先变更后删除了同一行，无法完整回滚")
+
     def _mine_dml_rollback(self, cursor, logminer, view, filters, expected_txns):
         with logminer:
             xid_column = ""
             undo_xids = set()
             if expected_txns is not None:
-                # 19c 还需保留 LOB、XML 和 UNSUPPORTED 变更，避免只留下普通表的回滚。
-                filters += (
-                    " and operation_code in (1, 2, 3, 10, 11, 29, 68, 70, 71, 255)"
-                )
-                xid_column = ", xid"
+                filters += self.SCN_CHANGE_FILTER
+                xid_column = ", xid, row_id"
             # 保留 redo 缺口标记，其余记录只读取当前工单会话。
             cursor.execute(
                 f"""select sql_redo, sql_undo, csf, status, operation_code, rs_id, ssn{xid_column}
@@ -1394,16 +1414,16 @@ class OracleEngine(EngineBase):
             fragment_key = None
             redo_parts = []
             undo_parts = []
+            changed_row_ids = set()
             # CSF 为 1 表示语句还有分片，拼接完整后按执行顺序的倒序保存。
             for record in cursor:
                 redo, undo, continued, status, operation_code, rs_id, ssn = record[:7]
                 if operation_code == 34:
                     raise ValueError("Oracle LogMiner 检测到 redo 缺口")
                 if expected_txns is not None:
-                    if operation_code not in (1, 2, 3):
-                        raise ValueError(
-                            f"Oracle 无法生成回滚 SQL (OPERATION_CODE={operation_code})"
-                        )
+                    self._check_reversible(
+                        operation_code, status, record[8], changed_row_ids
+                    )
                     if record[7] is not None:
                         undo_xids.add(record[7])
                 if status != 0:
@@ -1533,7 +1553,21 @@ class OracleEngine(EngineBase):
                     conn.commit()
                 return True
 
+            check_changes = None
             if scns is not None:
+                # 纯 DDL 工单只需表定义，其余工单中的数据变更要能全部还原。
+                if not all(
+                    re.match(
+                        r"\s*(create|alter|drop|truncate|rename|comment|grant|revoke)\b",
+                        remove_comments(row.sql, db_type="oracle"),
+                        re.I,
+                    )
+                    for row in execute_rows
+                ):
+                    check_changes = f"""select operation_code, status, row_id
+                        from {view}
+                        where operation_code = 34 or ({filters}{self.SCN_CHANGE_FILTER})
+                        order by scn, rs_id, ssn, rownum"""
                 filters += " and operation_code in (1, 2, 3)"
             # 缺口记录可能没有会话信息，原 XML 聚合也需保留缺口标记。
             gap_column = (
@@ -1551,6 +1585,13 @@ class OracleEngine(EngineBase):
                            {gap_filter}
                            group by  scn,rs_id,ssn  order by scn desc"""
             with logminer:
+                if check_changes:
+                    changed_row_ids = set()
+                    cursor.execute(check_changes)
+                    for operation_code, status, row_id in cursor:
+                        self._check_reversible(
+                            operation_code, status, row_id, changed_row_ids
+                        )
                 cursor.execute(undo_sql)
                 rows = cursor.fetchall()
             if check_rollback and any(row[2] for row in rows):

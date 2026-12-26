@@ -190,9 +190,9 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                     ("online.log", 1),
                 ]
                 self.cursor.__iter__.return_value = [
-                    ("first", "undo", 0, 0, 3, "A", 1, b"X1"),
-                    ("second", "undo '<&", 1, 0, 3, "B", 1, b"X1"),
-                    (None, "乙';", 0, 0, 3, "B", 1, b"X1"),
+                    ("first", "undo", 0, 0, 3, "A", 1, b"X1", "R1"),
+                    ("second", "undo '<&", 1, 0, 3, "B", 1, b"X1", "R2"),
+                    (None, "乙';", 0, 0, 3, "B", 1, b"X1", "R3"),
                 ]
                 _, row = self.run_scn_workflow(
                     version, start=(420, "YES", container), affected_rows=2
@@ -227,11 +227,11 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                 self.engine.get_backup_connection.assert_not_called()
 
     def test_19c_incomplete_rollback_blocks_download(self):
-        valid = ("redo", "undo", 0, 0, 3, "B", 1, b"X1")
+        valid = ("redo", "undo", 0, 0, 3, "B", 1, b"X1", "R4")
         for records in [
             [],
-            [valid, (None, None, 0, 0, 34, None, None, None)],
-            [valid, ("redo", None, 0, 0, 3, "C", 1, b"X1")],
+            [valid, (None, None, 0, 0, 34, None, None, None, None)],
+            [valid, ("redo", None, 0, 0, 3, "C", 1, b"X1", "R5")],
             [
                 valid,
                 (
@@ -243,14 +243,24 @@ class TestOracleLogMinerBackup(SimpleTestCase):
                     "C",
                     1,
                     b"X1",
+                    "R0",
                 ),
             ],
-            [("fragment", None, 1, 0, 3, "A", 1, b"X1"), valid],
-            [valid, ("fragment", None, 1, 0, 3, "C", 1, b"X1")],
-            [valid, ("unsupported", "undo", 0, 2, 3, "C", 1, b"X1")],
-            [valid, (None, None, 0, 2, 255, "C", 1, b"X2")],
-            [valid, (None, None, 0, 0, 68, "C", 1, b"X2")],
-            [valid, (None, None, 0, 0, 11, "C", 1, b"X2")],
+            [("fragment", None, 1, 0, 3, "A", 1, b"X1", "R6"), valid],
+            [valid, ("fragment", None, 1, 0, 3, "C", 1, b"X1", "R7")],
+            [valid, ("unsupported", "undo", 0, 2, 3, "C", 1, b"X1", "R8")],
+            [valid, (None, None, 0, 2, 255, "C", 1, b"X2", "R9")],
+            [valid, (None, None, 0, 0, 68, "C", 1, b"X2", "R10")],
+            # 先变更后删除同一行，更早的回滚 SQL 会按旧 ROWID 找不到该行。
+            [
+                ("redo", "undo", 0, 0, 3, "A", 1, b"X1", "SAME"),
+                ("redo", "undo", 0, 0, 2, "B", 1, b"X2", "SAME"),
+            ],
+            [
+                ("redo", "undo", 0, 0, 1, "A", 1, b"X1", "SAME"),
+                ("redo", "undo", 0, 0, 2, "B", 1, b"X2", "SAME"),
+            ],
+            [valid, (None, None, 0, 0, 11, "C", 1, b"X2", "R11")],
         ]:
             with self.subTest(records=records):
                 self.cursor.fetchall.return_value = [("online.log", 1)]
@@ -271,8 +281,8 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         self.cursor.connection.version = "19.29.0.0.0"
         self.cursor.fetchall.return_value = [("online.log", 1)]
         self.cursor.__iter__.return_value = [
-            ("redo1", "undo1", 0, 0, 3, "A", 1, b"X1"),
-            ("redo2", "undo2", 0, 0, 3, "B", 1, b"X1"),
+            ("redo1", "undo1", 0, 0, 3, "A", 1, b"X1", "R12"),
+            ("redo2", "undo2", 0, 0, 3, "B", 1, b"X1", "R13"),
         ]
         ok = self.engine.backup(
             SimpleNamespace(id=7, syntax_type=2),
@@ -320,7 +330,9 @@ class TestOracleLogMinerBackup(SimpleTestCase):
 
     def test_19c_backup_write_failure_blocks_download(self):
         self.cursor.fetchall.return_value = [("online.log", 1)]
-        self.cursor.__iter__.return_value = [("redo", "undo", 0, 0, 3, "A", 1, b"X1")]
+        self.cursor.__iter__.return_value = [
+            ("redo", "undo", 0, 0, 3, "A", 1, b"X1", "R14")
+        ]
         self.backup_cursor.executemany.side_effect = RuntimeError("write failed")
         self.assert_rollback_blocked()
         self.backup_cursor.executemany.assert_called_once()
@@ -341,6 +353,38 @@ class TestOracleLogMinerBackup(SimpleTestCase):
         self.assertIn("xmlagg", query)
         self.assertIn("src_con_id", query)
         self.backup_cursor.executemany.assert_not_called()
+
+    def test_19c_mixed_workflow_blocks_irreversible_changes(self):
+        ddl = ReviewResult(sql="create table docs (id number)")
+        dml = ReviewResult(sql="update notes set flag=1", affected_rows=1)
+        self.cursor.connection.version = "19.29.0.0.0"
+        for rows, changes, expected in [
+            ([dml, ddl], [(3, 0, "A"), (1, 0, "B")], True),
+            ([dml, ddl], [(3, 0, "A"), (10, 0, "B")], False),
+            ([dml, ddl], [(3, 2, "A")], False),
+            ([dml, ddl], [(3, 0, "A"), (2, 0, "A")], False),
+            ([dml, ddl], [(2, 0, "A"), (1, 0, "A")], True),
+            # 索引组织表的行共用同一个占位 ROWID，回滚 SQL 按主键定位。
+            (
+                [dml, ddl],
+                [(3, 0, "AAASPz" + "A" * 12), (2, 0, "AAASPz" + "A" * 12)],
+                True,
+            ),
+            ([ddl], [(255, 0, "A")], True),
+        ]:
+            with self.subTest(rows=len(rows), changes=changes):
+                self.cursor.fetchall.side_effect = [[("online.log", 1)], []]
+                self.cursor.__iter__.return_value = changes
+                ok = self.engine.backup(
+                    SimpleNamespace(id=7, syntax_type=1),
+                    self.cursor,
+                    None,
+                    None,
+                    execute_rows=rows,
+                    scns={"start_scn": 420, "end_scn": 435},
+                )
+                self.assertEqual(ok, expected)
+                self.assertIn("end_logmnr", self.cursor.execute.call_args.args[0])
 
     def check_mixed_workflow_gap(self, log_files=None):
         # 表定义已在 LogMiner 启动前写入，遇到缺口时仍需禁止下载。
