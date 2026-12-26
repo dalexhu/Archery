@@ -15,7 +15,12 @@ from django.conf import settings
 
 from sql.engines.models import ReviewResult
 from sql.utils.resource_group import user_groups, auth_group_users
-from common.utils.const import WorkflowStatus, WorkflowType, WorkflowAction
+from common.utils.const import (
+    WorkflowAccess,
+    WorkflowAction,
+    WorkflowStatus,
+    WorkflowType,
+)
 from sql.models import (
     WorkflowAudit,
     WorkflowAuditDetail,
@@ -429,7 +434,11 @@ class AuditV2:
         return "工单已正常提交"
 
     def can_operate(
-        self, action: WorkflowAction, actor: Users, *, raise_exception: bool = True
+        self,
+        action: Union[WorkflowAction, WorkflowAccess],
+        actor: Users,
+        *,
+        raise_exception: bool = True,
     ) -> bool:
         """校验操作；默认抛出拒绝原因，权限查询可选择返回 False。"""
         try:
@@ -444,7 +453,12 @@ class AuditV2:
         can_operate, WorkflowAction.EXECUTE_START, raise_exception=False
     )
 
-    def _validate_operation(self, action: WorkflowAction, actor: Users) -> None:
+    def _validate_operation(
+        self, action: Union[WorkflowAction, WorkflowAccess], actor: Users
+    ) -> None:
+        # 查看详情不受审批状态限制，没有审批信息时也可以判断
+        if action == WorkflowAccess.VIEW:
+            return self._validate_view(actor)
         if not self.audit:
             raise AuditException("给定工单未绑定审批信息, 无法进行操作")
         # 首先检查工单状态和相关操作是否匹配, 如已通过的工单不能再通过
@@ -532,6 +546,26 @@ class AuditV2:
             return
 
         raise AuditException(f"不支持的操作, 无法判断权限")
+
+    def _validate_view(self, actor: Users) -> None:
+        """申请人、同资源组的审批人、审计人员和超级用户可以查看查询权限申请和归档详情"""
+        if self.workflow_type == WorkflowType.QUERY:
+            review_permission = "sql.query_review"
+        elif self.workflow_type == WorkflowType.ARCHIVE:
+            review_permission = "sql.archive_review"
+        else:
+            raise AuditException(f"不支持的工单类型: {self.workflow_type}")
+        if (
+            actor.is_superuser
+            or actor.has_perm("sql.audit_user")
+            or actor.username == self.workflow.user_name
+        ):
+            return
+        if actor.has_perm(review_permission) and any(
+            group.group_id == self.resource_group_id for group in user_groups(actor)
+        ):
+            return
+        raise AuditException("用户无权查看当前工单")
 
     def _is_terminable_by_reviewer(self, actor: Users) -> bool:
         """SQL 上线工单执行前, 已经过的和当前的审批节点均可终止工单"""

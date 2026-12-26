@@ -1,3 +1,5 @@
+from enum import Enum
+
 from django.db import models
 
 
@@ -33,6 +35,12 @@ class WorkflowAction(models.IntegerChoices):
     EXECUTE_SET_TIME = 4, "设置定时执行"
     EXECUTE_START = 5, "开始执行"
     EXECUTE_END = 6, "执行结束"
+
+
+class WorkflowAccess(Enum):
+    """工单的只读访问。不改变工单，也不写操作日志，所以不放进 WorkflowAction，避免被审核接口接受"""
+
+    VIEW = "view"
 
 
 class SQLTuning:

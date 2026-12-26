@@ -3,8 +3,13 @@
 import pytest
 from django.contrib.auth.models import Group, Permission
 
-from common.utils.const import WorkflowStatus, WorkflowType
+from common.utils.const import (
+    WorkflowAccess,
+    WorkflowStatus,
+    WorkflowType,
+)
 from sql.models import ResourceGroup, WorkflowAudit
+from sql.utils.workflow_audit import AuditException, AuditV2
 
 
 @pytest.fixture
@@ -101,3 +106,36 @@ def test_detail_requires_login(client, detail_records, kind, entry):
     response = client.get(detail_records[kind][entry])
     assert response.status_code == 302
     assert response.url == "/login/"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("kind", ["query", "archive"])
+@pytest.mark.parametrize("status", [None, *WorkflowStatus])
+def test_view_does_not_depend_on_audit_status(
+    normal_user, django_user_model, detail_records, kind, status
+):
+    """没有审批信息或审批已结束时，查看权限的判断不变。"""
+    record = detail_records[kind][0]
+    audits = WorkflowAudit.objects.filter(workflow_id=record.pk)
+    if status is None:
+        audits.delete()
+    else:
+        audits.update(current_status=status)
+    handler = AuditV2(
+        workflow=record,
+        resource_group=record.resource_group if kind == "archive" else "",
+    )
+    assert (handler.audit is None) == (status is None)
+    other = django_user_model.objects.create(username="other_user")
+    assert handler.can_operate(WorkflowAccess.VIEW, normal_user)
+    assert not handler.can_operate(WorkflowAccess.VIEW, other, raise_exception=False)
+    with pytest.raises(AuditException, match="无权查看"):
+        handler.can_operate(WorkflowAccess.VIEW, other)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_view_is_not_available_for_sql_workflow(sql_workflow, super_user):
+    """SQL 上线工单有自己的查看规则，这里不处理。"""
+    workflow, _ = sql_workflow
+    with pytest.raises(AuditException, match="不支持的工单类型"):
+        AuditV2(workflow=workflow).can_operate(WorkflowAccess.VIEW, super_user)
